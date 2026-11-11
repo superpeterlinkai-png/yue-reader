@@ -1,0 +1,42 @@
+# Private reading material and personal configuration
+data/
+local-config.json
+tools.json
+.env
+.env.*
+*.sqlite*
+*.db
+*.pdf
+*.epub
+*.docx
+*.ris
+*.bib
+*.log
+server-process.json
+
+# Generated assets, interpreters, packages and tests
+static/vendor/
+runtime/
+.venv/
+venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.test-work/
+.build-cache/
+build/
+dist/
+release/
+*.zip
+*.exe
+*.dll
+*.pdb
+
+# Private local setup notes from a development installation
+使用说明.md
+API_CONTRACT.md
+启动阅读站.ps1
+启动阅读站.cmd
+
+.DS_Store
+Thumbs.db
