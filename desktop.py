@@ -144,7 +144,7 @@ class LocalServer:
             self.server = None
 
 
-def self_test(output_path=None):
+def self_test(output_path=None, check_translation=False):
     """Check the frozen native libraries and resources without opening a window."""
     result = {"ok": False}
     base = Path(output_path).resolve().parent if output_path else None
@@ -174,17 +174,29 @@ def self_test(output_path=None):
             doc.close()
             client = application.app.test_client()
             assert client.get("/api/status").status_code == 200
-            assert client.get("/").status_code == 200
+            home = client.get("/")
+            assert home.status_code == 200
+            assert all(control in home.data for control in (b'readerFocus', b'resumeReading', b'viewBack'))
+            assert client.get("/api/translation-settings").get_json()["provider"] == "local"
+            assert client.get("/api/document-translations").get_json()["items"] == []
             assert standalone_ocr.is_available(), "Bundled OCR models are missing"
             ocr_result = standalone_ocr.ocr_image(ocr_fixture)
             assert "Reader" in ocr_result["text"] and ocr_result["words"], "Bundled OCR inference failed"
             assert "經驗" in query_variants("经验"), "OpenCC dictionaries are missing"
-            for relative in ["static/app.js", "static/styles.css", "static/vendor/pdf.mjs",
+            for relative in ["static/app.js", "static/styles.css", "static/reading-position.js",
+                             "static/reading-find.js", "static/reading-layout.js", "static/reading-layout.css", "static/vendor/pdf.mjs",
                              "static/vendor/pdf.worker.mjs", "static/vendor/pdf_viewer.css"]:
                 assert (RESOURCE_ROOT / relative).is_file(), relative
             result = {"ok": True, "native_pdf": True, "webview2_interop": True, "offline_ocr_models": True,
                       "offline_ocr_inference": True, "opencc_dictionaries": True,
                       "http_routes": True, "bundled_static": True, "private_data_in_bundle": False}
+            if check_translation:
+                check = client.post("/api/translate", json={
+                    "source": "de", "target": "zh-TW", "text": "Der Brief wurde erst 1872 veröffentlicht."})
+                details = check.get_json()
+                if check.status_code != 200 or "1872" not in details.get("translated", ""):
+                    raise RuntimeError(details.get("error") or "离线德译中验证失败")
+                result["offline_translation"] = details["translated"]
     except Exception as exc:
         import traceback
         result = {"ok": False, "error": str(exc), "traceback": traceback.format_exc()}
@@ -198,10 +210,11 @@ def self_test(output_path=None):
 def main():
     parser = argparse.ArgumentParser(description="Yue Reader desktop")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--self-test-offline", action="store_true")
     parser.add_argument("--self-test-output")
     args = parser.parse_args()
-    if args.self_test:
-        return self_test(args.self_test_output)
+    if args.self_test or args.self_test_offline:
+        return self_test(args.self_test_output, args.self_test_offline)
 
     mutex = acquire_single_instance()
     if mutex is None:

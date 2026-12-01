@@ -17,12 +17,13 @@ import zipfile
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+from flask import Flask, abort, has_request_context, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
 import pdf_engine
 import translator
+import document_translation
 from metadata_clean import clean_title, clean_author
 from readerconfig import data_dir
 from chinese_search import query_variants
@@ -96,6 +97,17 @@ def init_db():
         );
         CREATE INDEX IF NOT EXISTS notes_doc ON notes(doc_id);
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS collections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS doc_collections (
+          doc_id INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+          collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+          PRIMARY KEY(doc_id,collection_id)
+        );
+        CREATE INDEX IF NOT EXISTS doc_collections_collection ON doc_collections(collection_id,doc_id);
+        CREATE INDEX IF NOT EXISTS files_doc ON files(doc_id);
         CREATE TABLE IF NOT EXISTS ocr_jobs (
           id TEXT PRIMARY KEY, doc_id INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
           start_page INTEGER NOT NULL, end_page INTEGER NOT NULL, total INTEGER NOT NULL,
@@ -307,6 +319,10 @@ def parse_json(value, default):
 
 def doc_json(row, con=None):
     d = dict(row)
+    title=str(d.get('title') or '').strip()
+    if not d.get('metadata_edited') and (title.casefold() in ('anonymous','(anonymous)','untitled')
+            or re.fullmatch(r'\d+\.tif',title,re.IGNORECASE) or re.fullmatch(r'.+\.qxd',title,re.IGNORECASE)):
+        d['title']=re.sub(r'\.pdf$','',d.get('filename') or '',flags=re.IGNORECASE)
     d.pop("sha256",None)
     d["tags"] = parse_json(d.get("tags"),[])
     d["favorite"] = bool(d.get("favorite"))
@@ -315,7 +331,77 @@ def doc_json(row, con=None):
     if con:
         d["duplicate_count"] = max(0,con.execute("SELECT COUNT(*) FROM files WHERE doc_id=?",(d["id"],)).fetchone()[0]-1)
         d["note_count"] = con.execute("SELECT COUNT(*) FROM notes WHERE doc_id=?",(d["id"],)).fetchone()[0]
+        d['collections']=[dict(r) for r in con.execute('SELECT c.id,c.name FROM collections c JOIN doc_collections dc ON dc.collection_id=c.id WHERE dc.doc_id=? ORDER BY c.name COLLATE NOCASE,c.id',(d['id'],))]
+        files=con.execute('SELECT path,source FROM files WHERE doc_id=? ORDER BY CASE WHEN path=? THEN 0 ELSE 1 END,path',(d['id'],d['path'])).fetchall()
+        chosen=files[0] if files else {'path':d['path'],'source':d['source']}
+        if has_request_context():
+            folder=request.args.get('folder','')
+            selected_source=request.args.get('source','')
+            if folder:
+                chosen=next((f for f in files if path_is_within(Path(f['path']).parent,folder,exact=request.args.get('folder_exact')=='1')),chosen)
+            elif selected_source:
+                chosen=next((f for f in files if normalized_path(f['source'])==normalized_path(selected_source)),chosen)
+        parent=Path(chosen['path']).parent
+        d['folder_absolute']=str(parent)
+        d['folder_source']=str(chosen['source'])
+        try:
+            relative=parent.relative_to(Path(chosen['source'])).as_posix()
+            d['folder_path']='' if relative=='.' else relative
+        except ValueError:
+            d['folder_path']=str(parent)
     return d
+
+
+def normalized_path(value):
+    return os.path.normcase(os.path.abspath(os.path.normpath(str(value))))
+
+
+def path_is_within(path,folder,exact=False):
+    path=normalized_path(path); folder=normalized_path(folder)
+    return path==folder or (not exact and path.startswith(folder.rstrip('\\/')+os.sep))
+
+
+def folder_name_key(name):
+    match=re.match(r'^([一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九])[、.．\s]',name)
+    if not match: return (1,0,name.casefold())
+    digits={char:value for value,char in enumerate('一二三四五六七八九',1)}
+    prefix=match.group(1)
+    if '十' in prefix:
+        tens,ones=prefix.split('十')
+        number=digits.get(tens,1)*10+digits.get(ones,0)
+    else: number=digits[prefix]
+    return (0,number,name.casefold())
+
+
+def collection_json(row,con):
+    value=dict(row)
+    value['count']=con.execute('SELECT COUNT(*) FROM doc_collections WHERE collection_id=?',(value['id'],)).fetchone()[0]
+    return value
+
+
+def get_collection(collection_id,con):
+    row=con.execute('SELECT * FROM collections WHERE id=?',(collection_id,)).fetchone()
+    if not row: abort(404,description='文献集不存在')
+    return row
+
+
+def validated_doc_ids(value,con):
+    if not isinstance(value,list) or not value or len(value)>5000:
+        abort(400,description='请选择 1–5000 篇文献')
+    ids=[]
+    for item in value:
+        if isinstance(item,bool) or not str(item).isdigit() or int(item)<1:
+            abort(400,description='文献编号无效')
+        if int(item) not in ids: ids.append(int(item))
+    existing={r[0] for r in con.execute('SELECT id FROM docs WHERE id IN ('+','.join('?' for _ in ids)+')',ids)}
+    if len(existing)!=len(ids): abort(404,description='部分文献已不存在，请刷新列表后重试')
+    return ids
+
+
+def validated_collection_name(value):
+    if not isinstance(value,str) or not value.strip() or len(value.strip())>120:
+        abort(400,description='文献集名称应为 1–120 个字符')
+    return value.strip()
 
 
 def note_json(row):
@@ -451,31 +537,149 @@ def scan():
     return jsonify(started=launch_scan())
 
 
+@app.get('/api/library-facets')
+def library_facets():
+    with connect() as con:
+        configured=json.loads(con.execute("SELECT value FROM settings WHERE key='sources'").fetchone()[0])
+        files=con.execute('SELECT path,doc_id FROM files').fetchall()
+        roots=[]; known=set()
+        for source in configured:
+            root_path=Path(os.path.abspath(os.path.normpath(source)))
+            key=normalized_path(root_path)
+            if key in known: continue
+            known.add(key)
+            root={'path':str(root_path),'name':root_path.name or str(root_path),'_docs':set(),'_children':{}}
+            for entry in files:
+                parent=Path(entry['path']).parent
+                if not path_is_within(parent,root_path): continue
+                relative=parent.relative_to(root_path)
+                node=root; node['_docs'].add(entry['doc_id']); current=root_path
+                for part in relative.parts:
+                    current=current/part
+                    node=node['_children'].setdefault(os.path.normcase(part),{'path':str(current),'name':part,'_docs':set(),'_children':{}})
+                    node['_docs'].add(entry['doc_id'])
+            if root['_docs']: roots.append(root)
+        def serialize(node):
+            return {'path':node['path'],'name':node['name'],'count':len(node['_docs']),
+                'children':[serialize(child) for child in sorted(node['_children'].values(),key=lambda n:folder_name_key(n['name']))]}
+        tags=[dict(r) for r in con.execute("SELECT t.value AS name,COUNT(DISTINCT d.id) AS count FROM docs d,json_each(d.tags) t WHERE typeof(t.value)='text' AND t.value<>'' GROUP BY t.value ORDER BY t.value COLLATE NOCASE")]
+        collections=[collection_json(r,con) for r in con.execute('SELECT * FROM collections ORDER BY name COLLATE NOCASE,id').fetchall()]
+        loose_count=con.execute('SELECT COUNT(*) FROM docs d WHERE NOT EXISTS(SELECT 1 FROM doc_collections dc WHERE dc.doc_id=d.id)').fetchone()[0]
+    return jsonify(roots=[serialize(root) for root in roots],tags=tags,collections=collections,loose_count=loose_count)
+
+
+@app.route('/api/collections',methods=['GET','POST'])
+def collection_list():
+    with connect() as con:
+        if request.method=='GET':
+            return jsonify(items=[collection_json(r,con) for r in con.execute('SELECT * FROM collections ORDER BY name COLLATE NOCASE,id').fetchall()])
+        name=validated_collection_name((request.get_json() or {}).get('name'))
+        try:
+            cur=con.execute('INSERT INTO collections(name,created_at,updated_at) VALUES(?,?,?)',(name,now(),now()))
+        except sqlite3.IntegrityError:
+            abort(409,description='已有同名文献集')
+        result=collection_json(get_collection(cur.lastrowid,con),con)
+    return jsonify(result),201
+
+
+@app.route('/api/collections/<int:collection_id>',methods=['PATCH','DELETE'])
+def collection_edit(collection_id):
+    with connect() as con:
+        get_collection(collection_id,con)
+        if request.method=='DELETE':
+            con.execute('DELETE FROM collections WHERE id=?',(collection_id,))
+            return jsonify(ok=True)
+        name=validated_collection_name((request.get_json() or {}).get('name'))
+        try: con.execute('UPDATE collections SET name=?,updated_at=? WHERE id=?',(name,now(),collection_id))
+        except sqlite3.IntegrityError: abort(409,description='已有同名文献集')
+        result=collection_json(get_collection(collection_id,con),con)
+    return jsonify(result)
+
+
+@app.post('/api/collections/<int:collection_id>/documents')
+def collection_documents(collection_id):
+    data=request.get_json() or {}
+    action=data.get('action')
+    if action not in ('add','remove'): abort(400,description='请选择添加或移出文献集')
+    with connect() as con:
+        get_collection(collection_id,con)
+        ids=validated_doc_ids(data.get('doc_ids'),con)
+        before=con.total_changes
+        if action=='add':
+            con.executemany('INSERT OR IGNORE INTO doc_collections(doc_id,collection_id) VALUES(?,?)',[(doc_id,collection_id) for doc_id in ids])
+        else:
+            con.executemany('DELETE FROM doc_collections WHERE doc_id=? AND collection_id=?',[(doc_id,collection_id) for doc_id in ids])
+        changed=con.total_changes-before
+        result=collection_json(get_collection(collection_id,con),con); result['changed']=changed
+    return jsonify(result)
+
+
+@app.post('/api/docs/batch')
+def batch_documents():
+    data=request.get_json() or {}
+    if not any(key in data for key in ('add_tags','remove_tags','status')): abort(400,description='请选择要修改的标签或阅读状态')
+    add=validate_tags(data.get('add_tags',[])); remove=set(validate_tags(data.get('remove_tags',[])))
+    status=data.get('status')
+    if 'status' in data and status not in ('unread','reading','done'): abort(400,description='阅读状态无效')
+    with connect() as con:
+        ids=validated_doc_ids(data.get('doc_ids'),con)
+        for doc_id in ids:
+            row=get_doc(doc_id,con)
+            tags=list(dict.fromkeys([tag for tag in parse_json(row['tags'],[]) if tag not in remove]+add))
+            if len(tags)>30: abort(400,description='单篇文献最多保留 30 个标签，请减少本次添加数量')
+            con.execute('UPDATE docs SET tags=?,status=? WHERE id=?',(json.dumps(tags,ensure_ascii=False),status if status is not None else row['status'],doc_id))
+    return jsonify(updated=len(ids),doc_ids=ids)
+
+
 @app.get('/api/docs')
 def docs():
     q=request.args.get('q','').strip()[:500]
     scope=request.args.get('scope','all')
+    search_in=request.args.get('search_in','all')
+    if search_in not in ('all','metadata','fulltext','notes'): abort(400,description='检索范围无效')
     filter_by=request.args.get('filter','all')
     source=request.args.get('source','')
     tag=request.args.get('tag','')
+    folder=request.args.get('folder','').strip()
+    folder_exact=request.args.get('folder_exact')=='1'
+    collection_id=request.args.get('collection_id','').strip()
+    sort=request.args.get('sort','')
+    sort_orders={
+        'title':'title COLLATE NOCASE ASC,id ASC',
+        'author':"CASE WHEN trim(COALESCE(author,''))='' THEN 1 ELSE 0 END,author COLLATE NOCASE ASC,title COLLATE NOCASE ASC,id ASC",
+        'year':"CASE WHEN year GLOB '[0-9][0-9][0-9][0-9]*' THEN CAST(substr(year,1,4) AS INTEGER) ELSE NULL END DESC,year DESC,title COLLATE NOCASE ASC,id ASC",
+        'recent':"COALESCE(last_read,'') DESC,id DESC",
+        'added':"COALESCE(created_at,'') DESC,id DESC",
+    }
+    if sort and sort not in sort_orders: abort(400,description='排序方式无效')
+    if folder and not Path(folder).is_absolute(): abort(400,description='文件夹路径应为绝对路径')
     limit=max(1,min(1000,request.args.get('limit',300,type=int)))
     offset=max(0,request.args.get('offset',0,type=int))
     terms=[]; args=[]; hits={}
     with connect() as con:
         if q:
             variants=query_variants(q)
-            for variant in variants:
-                sql,params=text_query(variant)
-                for row in con.execute(sql,params):
+            if search_in in ('all','fulltext'):
+                for variant in variants:
+                    sql,params=text_query(variant)
+                    for row in con.execute(sql,params):
+                        if row['doc_id'] not in hits:
+                            hits[row['doc_id']]={"match_page":row['page'],"snippet":snippet(row['text'],variants),'match_kind':'fulltext'}
+            if search_in in ('all','notes'):
+                notes_condition=' OR '.join("instr(lower(quote||' '||note),lower(?))>0" for _ in variants)
+                for row in con.execute('SELECT doc_id,page,quote,note FROM notes WHERE '+notes_condition+' ORDER BY id DESC',variants):
                     if row['doc_id'] not in hits:
-                        hits[row['doc_id']]={"match_page":row['page'],"snippet":snippet(row['text'],variants)}
-            notes_condition=' OR '.join("instr(lower(quote||' '||note),lower(?))>0" for _ in variants)
-            for row in con.execute('SELECT doc_id,page,quote,note FROM notes WHERE '+notes_condition+' ORDER BY id DESC',variants):
-                if row['doc_id'] not in hits:
-                    hits[row['doc_id']]={"match_page":row['page'],"snippet":snippet(row['quote']+' '+row['note'],variants),"match_kind":"note"}
-            metadata_condition=' OR '.join("instr(lower(title||' '||filename||' '||author||' '||year||' '||tags||' '||doi),lower(?))>0" for _ in variants)
-            terms.append('('+metadata_condition+(" OR id IN ("+','.join('?' for _ in hits)+")" if hits else "")+")")
-            args.extend(variants); args.extend(hits)
+                        hits[row['doc_id']]={"match_page":row['page'],"snippet":snippet(row['quote']+' '+row['note'],variants),"match_kind":"note"}
+            query_terms=[]
+            if search_in in ('all','metadata'):
+                query_terms.extend("instr(lower(title||' '||filename||' '||author||' '||year||' '||tags||' '||doi||' '||journal||' '||publisher),lower(?))>0" for _ in variants)
+                args.extend(variants)
+                paths_condition=' OR '.join('instr(lower(f.path),lower(?))>0' for _ in variants)
+                query_terms.append('EXISTS(SELECT 1 FROM files f WHERE f.doc_id=docs.id AND ('+paths_condition+'))')
+                args.extend(variants)
+            if hits:
+                query_terms.append('id IN ('+','.join('?' for _ in hits)+')'); args.extend(hits)
+            terms.append('('+' OR '.join(query_terms)+')' if query_terms else '0')
         if scope=='favorites': terms.append('favorite=1')
         elif scope=='recent': terms.append('read_page>0')
         elif scope=='unread': terms.append("status='unread'")
@@ -483,6 +687,7 @@ def docs():
         elif scope=='done': terms.append("status='done'")
         elif scope=='notes': terms.append('EXISTS(SELECT 1 FROM notes WHERE notes.doc_id=docs.id)')
         if filter_by=='reading': terms.append("status='reading'")
+        elif filter_by=='unread': terms.append("status='unread'")
         elif filter_by=='done': terms.append("status='done'")
         elif filter_by=='scanned': terms.append('has_text=0')
         elif filter_by=='duplicates': terms.append('(SELECT COUNT(*) FROM files WHERE files.doc_id=docs.id)>1')
@@ -490,9 +695,19 @@ def docs():
             terms.append('EXISTS(SELECT 1 FROM files WHERE files.doc_id=docs.id AND source=?)'); args.append(source)
         if tag:
             terms.append('EXISTS(SELECT 1 FROM json_each(docs.tags) WHERE value=?)'); args.append(tag)
+        if folder:
+            matching=sorted({row['doc_id'] for row in con.execute('SELECT path,doc_id FROM files')
+                if path_is_within(Path(row['path']).parent,folder,exact=folder_exact)})
+            terms.append('id IN ('+','.join('?' for _ in matching)+')' if matching else '0'); args.extend(matching)
+        if collection_id=='none':
+            terms.append('NOT EXISTS(SELECT 1 FROM doc_collections dc WHERE dc.doc_id=docs.id)')
+        elif collection_id:
+            if not collection_id.isdigit(): abort(400,description='文献集编号无效')
+            get_collection(int(collection_id),con)
+            terms.append('EXISTS(SELECT 1 FROM doc_collections dc WHERE dc.doc_id=docs.id AND dc.collection_id=?)'); args.append(int(collection_id))
         where=' WHERE '+' AND '.join(terms) if terms else ''
         total=con.execute('SELECT COUNT(*) FROM docs'+where,args).fetchone()[0]
-        order="COALESCE(last_read,'') DESC,id DESC" if scope=='recent' else "favorite DESC,COALESCE(last_read,'') DESC,id DESC"
+        order=sort_orders.get(sort) or ("COALESCE(last_read,'') DESC,id DESC" if scope=='recent' else "favorite DESC,COALESCE(last_read,'') DESC,id DESC")
         rows=con.execute('SELECT * FROM docs'+where+' ORDER BY '+order+' LIMIT ? OFFSET ?',args+[limit,offset]).fetchall()
         result=[]
         for row in rows:
@@ -570,7 +785,8 @@ def search_doc(doc_id):
     condition=' OR '.join('instr(lower(text),lower(?))>0' for _ in variants)
     with connect() as con:
         rows=con.execute('SELECT page,text FROM pages WHERE doc_id=? AND ('+condition+') ORDER BY page LIMIT 500',(doc_id,*variants)).fetchall()
-    return jsonify(hits=[{'page':r['page'],'snippet':snippet(r['text'],variants)} for r in rows])
+    return jsonify(hits=[{'page':r['page'],'snippet':snippet(r['text'],variants)} for r in rows],
+                   variants=variants)
 
 
 @app.route('/api/docs/<int:doc_id>/outline',methods=['POST','PUT'])
@@ -796,7 +1012,8 @@ def upload():
 def translate_selection():
     data=request.get_json() or {}
     try:
-        return jsonify(translator.translate(data.get('text',''),data.get('source','en'),data.get('target','zh-CN')))
+        return jsonify(translator.translate(data.get('text',''),data.get('source','en'),
+                                           data.get('target','zh-CN'),data.get('doc_id')))
     except translator.TranslationError as exc:
         return jsonify(error=str(exc),code=exc.code),exc.http_status
 
@@ -945,7 +1162,8 @@ def export_all():
                 groups.setdefault(n['doc_id'],[]).append(n)
             text='\n\n---\n\n'.join(notes_markdown(d,groups[d['id']]) for d in ds if d['id'] in groups)
             return download(text or '# 摘录工作台\n\n暂无摘录。','文献摘录.md','text/markdown')
-        data={'version':1,'exported_at':now(),'sources':sources(),'documents':[doc_json(d,con) for d in ds],'notes':[note_json(n) for n in ns]}
+        data={'version':1,'exported_at':now(),'sources':sources(),'documents':[doc_json(d,con) for d in ds],'notes':[note_json(n) for n in ns],
+              'collections':[collection_json(c,con) for c in con.execute('SELECT * FROM collections ORDER BY id').fetchall()]}
         if fmt=='json': return download(json.dumps(data,ensure_ascii=False,indent=2),'文献库数据.json','application/json')
         if fmt=='backup':
             temp=DATA/('backup-'+uuid.uuid4().hex+'.sqlite3')
@@ -964,6 +1182,7 @@ def export_all():
 
 
 init_db()
+document_translation.register_document_translation(app, DATA, doc_path, connect, save_ocr_page)
 
 if __name__=='__main__':
     mimetypes.add_type('text/javascript','.mjs')

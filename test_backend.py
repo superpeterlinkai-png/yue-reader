@@ -22,6 +22,8 @@ class BackendTest(unittest.TestCase):
     def setUp(self):
         with server.connect() as con:
             con.execute('DELETE FROM docs')
+            con.execute('DELETE FROM collections')
+            con.execute("UPDATE settings SET value=? WHERE key='sources'",(json.dumps([TEMP.name]),))
         self.client = server.app.test_client()
         self.path = Path(TEMP.name)/'religion.pdf'
         with pymupdf.open() as doc:
@@ -290,6 +292,109 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(response.data,updated); response.close()
         remaining.unlink()
         self.assertEqual(self.client.get(f'/api/docs/{self.doc_id}/file').status_code,404)
+
+    def test_folder_facets_use_all_copies_and_distinct_documents(self):
+        root_a=Path(TEMP.name)/'Library'; course=root_a/'SampleCourse'/'示例分组'
+        root_b=Path(TEMP.name)/'Downloads'; course.mkdir(parents=True,exist_ok=True); root_b.mkdir(exist_ok=True)
+        for path,source in [(course/'alternate-title.pdf',root_a),(course/'same-again.pdf',root_a),(root_b/'copy.pdf',root_b)]:
+            shutil.copy2(self.path,path)
+            self.assertEqual(server.ingest(path,str(source)),self.doc_id)
+        with server.connect() as con:
+            con.execute("UPDATE settings SET value=? WHERE key='sources'",(json.dumps([str(root_a),str(root_b),str(root_a/'empty')]),))
+        result=self.req('/api/library-facets').get_json()
+        self.assertEqual([node['count'] for node in result['roots']],[1,1])
+        nested=result['roots'][0]['children'][0]['children'][0]
+        self.assertEqual((nested['name'],nested['count']),('示例分组',1))
+        listing=self.req('/api/docs',query_string={'folder':str(root_a/'SampleCourse'),'limit':1}).get_json()
+        self.assertEqual(listing['total'],1)
+        self.assertEqual(listing['items'][0]['folder_path'],'SampleCourse/示例分组')
+        self.assertEqual(self.req('/api/docs',query_string={'folder':str(root_a/'SampleCourse'),'folder_exact':1}).get_json()['total'],0)
+        self.assertEqual(self.req('/api/docs',query_string={'folder':str(course),'folder_exact':1}).get_json()['total'],1)
+        self.assertEqual(self.req('/api/docs',query_string={'folder':str(root_a/'SampleCour')}).get_json()['total'],0)
+        for query in ['SampleCourse','示例分组','alternate-title']:
+            self.assertEqual(self.req('/api/docs',query_string={'q':query,'search_in':'metadata'}).get_json()['total'],1)
+            self.assertEqual(self.req('/api/docs',query_string={'q':query,'search_in':'fulltext'}).get_json()['total'],0)
+
+    def test_search_fields_and_sort_combine_with_collection_folder_and_status(self):
+        self.req(f'/api/docs/{self.doc_id}/notes','post',json={'page':2,'note':'OnlyNotesToken'})
+        for field,query,total in [('metadata','precise',0),('fulltext','precise',1),('notes','precise',0),('notes','OnlyNotesToken',1),('metadata','OnlyNotesToken',0),('all','OnlyNotesToken',1)]:
+            result=self.req('/api/docs',query_string={'search_in':field,'q':query}).get_json()
+            self.assertEqual(result['total'],total,(field,query))
+            if field=='notes' and total: self.assertEqual(result['items'][0]['match_page'],2)
+        with server.connect() as con:
+            con.execute("UPDATE docs SET title='Zulu',author='A Author',year='1990',status='unread',created_at='2020-01-01',last_read='2025-01-01' WHERE id=?",(self.doc_id,))
+            cur=con.execute("INSERT INTO docs(path,filename,source,title,author,year,status,created_at,last_read,page_count) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (str(Path(TEMP.name)/'alpha.pdf'),'alpha.pdf',TEMP.name,'Alpha','Z Author','2025','done','2026-01-01','2024-01-01',1))
+            second=cur.lastrowid
+            con.execute('INSERT INTO files(path,doc_id,source,mtime,size) VALUES(?,?,?,?,?)',(str(Path(TEMP.name)/'alpha.pdf'),second,TEMP.name,0,0))
+        collection=self.req('/api/collections','post',json={'name':'Course'}).get_json()['id']
+        self.req(f'/api/collections/{collection}/documents','post',json={'doc_ids':[self.doc_id,second],'action':'add'})
+        for sort,expected in [('title',second),('author',self.doc_id),('year',second),('recent',self.doc_id),('added',second)]:
+            result=self.req('/api/docs',query_string={'collection_id':collection,'folder':TEMP.name,'sort':sort,'limit':1}).get_json()
+            self.assertEqual(result['total'],2); self.assertEqual(result['items'][0]['id'],expected,sort)
+        result=self.req('/api/docs',query_string={'collection_id':collection,'folder':TEMP.name,'sort':'title','filter':'unread'}).get_json()
+        self.assertEqual([d['id'] for d in result['items']],[self.doc_id])
+        self.assertEqual(self.req('/api/docs?scope=notes').get_json()['total'],1)
+
+    def test_collections_and_batch_tags_preserve_documents_and_other_memberships(self):
+        first=self.req('/api/collections','post',json={'name':'First'}).get_json()['id']
+        other=self.req('/api/collections','post',json={'name':'Second'}).get_json()['id']
+        self.assertEqual(self.client.post('/api/collections',json={'name':'first'}).status_code,409)
+        for cid in [first,other]:
+            result=self.req(f'/api/collections/{cid}/documents','post',json={'doc_ids':[self.doc_id,self.doc_id],'action':'add'}).get_json()
+            self.assertEqual(result['count'],1); self.assertEqual(result['changed'],1)
+        self.req(f'/api/collections/{other}','patch',json={'name':'Renamed'})
+        self.req(f'/api/docs/{self.doc_id}','patch',json={'tags':['keep','remove']})
+        self.req('/api/docs/batch','post',json={'doc_ids':[self.doc_id],'add_tags':['keep','new','new'],'remove_tags':['remove'],'status':'done'})
+        doc=self.req(f'/api/docs/{self.doc_id}').get_json()
+        self.assertEqual(doc['tags'],['keep','new']); self.assertEqual(doc['status'],'done'); self.assertEqual(len(doc['collections']),2)
+        self.assertEqual(self.client.post('/api/docs/batch',json={'doc_ids':[self.doc_id,999999],'status':'reading'}).status_code,404)
+        self.assertEqual(self.req(f'/api/docs/{self.doc_id}').get_json()['status'],'done')
+        facets=self.req('/api/library-facets').get_json()
+        self.assertEqual(facets['loose_count'],0); self.assertEqual(facets['tags'],[{'name':'keep','count':1},{'name':'new','count':1}])
+        self.req(f'/api/collections/{first}/documents','post',json={'doc_ids':[self.doc_id],'action':'remove'})
+        self.assertEqual(self.req('/api/docs',query_string={'collection_id':first}).get_json()['total'],0)
+        self.assertEqual(self.req('/api/docs',query_string={'collection_id':other}).get_json()['total'],1)
+        self.req(f'/api/collections/{other}','delete')
+        self.assertEqual(self.req('/api/docs?collection_id=none').get_json()['total'],1)
+        self.assertEqual(self.req('/api/library-facets').get_json()['loose_count'],1)
+        self.assertTrue(self.path.exists())
+        self.assertEqual(self.req(f'/api/docs/{self.doc_id}/text?page=2').get_json()['page'],2)
+
+    def test_collection_migration_preserves_existing_reading_data(self):
+        self.req(f'/api/docs/{self.doc_id}','patch',json={'title':'User title','tags':['original'],'read_page':2})
+        note=self.req(f'/api/docs/{self.doc_id}/notes','post',json={'page':1,'note':'Keep my note'}).get_json()
+        with server.connect() as con:
+            before=[tuple(r) for r in con.execute('SELECT page,text FROM pages WHERE doc_id=? ORDER BY page',(self.doc_id,))]
+            con.execute('DROP TABLE doc_collections'); con.execute('DROP TABLE collections')
+        server.init_db()
+        collection=self.req('/api/collections','post',json={'name':'After migration'}).get_json()['id']
+        self.req(f'/api/collections/{collection}/documents','post',json={'doc_ids':[self.doc_id],'action':'add'})
+        server.init_db()
+        doc=self.req(f'/api/docs/{self.doc_id}').get_json()
+        self.assertEqual((doc['title'],doc['tags'],doc['read_page']),('User title',['original'],2))
+        self.assertEqual(doc['notes'][0]['id'],note['id']); self.assertEqual(doc['collections'][0]['id'],collection)
+        with server.connect() as con:
+            self.assertEqual([tuple(r) for r in con.execute('SELECT page,text FROM pages WHERE doc_id=? ORDER BY page',(self.doc_id,))],before)
+
+    def test_display_fallback_preserves_manual_titles_and_orders_numbered_folders(self):
+        for title in ['(anonymous)','anonymous','untitled','538.tif','674.tif','CHS-8-cook.qxd']:
+            with server.connect() as con:
+                con.execute('UPDATE docs SET title=?,metadata_edited=0 WHERE id=?',(title,self.doc_id))
+            self.assertEqual(self.req(f'/api/docs/{self.doc_id}').get_json()['title'],'religion')
+            with server.connect() as con:
+                self.assertEqual(con.execute('SELECT title FROM docs WHERE id=?',(self.doc_id,)).fetchone()[0],title)
+        self.req(f'/api/docs/{self.doc_id}','patch',json={'title':'untitled'})
+        self.assertEqual(self.req(f'/api/docs/{self.doc_id}').get_json()['title'],'untitled')
+        with server.connect() as con:
+            con.execute("UPDATE docs SET title='Meaningful title',metadata_edited=0 WHERE id=?",(self.doc_id,))
+            for prefix in ['一','三','二','五','六','四','十','十一']:
+                con.execute('INSERT INTO files(path,doc_id,source,mtime,size) VALUES(?,?,?,?,?)',
+                    (str(Path(TEMP.name)/(prefix+'、主题')/'copy.pdf'),self.doc_id,TEMP.name,0,0))
+        self.assertEqual(self.req(f'/api/docs/{self.doc_id}').get_json()['title'],'Meaningful title')
+        tree=self.req('/api/library-facets').get_json()['roots'][0]
+        self.assertEqual([child['name'] for child in tree['children']],
+            [prefix+'、主题' for prefix in ['一','二','三','四','五','六','十','十一']])
 
 
 if __name__=='__main__':

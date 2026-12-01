@@ -9,6 +9,9 @@ import translator
 class TranslatorTests(unittest.TestCase):
     def setUp(self):
         translator._translate_cached.cache_clear()
+        settings = patch('translator._read_settings', return_value={'provider': 'mymemory'})
+        settings.start()
+        self.addCleanup(settings.stop)
 
     def response(self, translated="译文", status=200, details="", http_status=200):
         response = MagicMock()

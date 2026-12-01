@@ -13,7 +13,7 @@ class SettingsTests(unittest.TestCase):
         self.patch=patch('translator.readerconfig.data_dir',return_value=Path(self.temp.name));self.patch.start()
     def tearDown(self):self.patch.stop();self.temp.cleanup()
     def test_no_key_exposed_and_unsafe_base_rejected(self):
-        self.assertEqual(translator.get_settings()['provider'],'mymemory')
+        self.assertEqual(translator.get_settings()['provider'],'local')
         for base in ['http://remote.example/v1','https://key@example.org/v1','https://example.org/v1?key=secret']:
             with self.assertRaises(translator.TranslationError):translator.save_settings({'provider':'custom','api_base':base,'model':'test'})
     @unittest.skipUnless(os.name=='nt','Windows DPAPI test')
