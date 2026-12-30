@@ -92,3 +92,5 @@ powershell -ExecutionPolicy Bypass -File build_windows.ps1 -Python .venv\Scripts
 ## 许可证
 
 YueReader 源码采用 [GNU AGPL-3.0](LICENSE)。第三方组件保留各自许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。文献、阅读数据库、私人配置及截图不属于可公开的软件源码。
+
+[请 Anthropic 勿抓取本库或将其用于训练](ANTHROPIC-OPT-OUT.md) · [Anthropic opt-out request](ANTHROPIC-OPT-OUT.md)

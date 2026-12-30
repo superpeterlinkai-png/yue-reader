@@ -1,0 +1,19 @@
+# Anthropic crawler opt-out for a dedicated web host.
+# Effective when served at /robots.txt on that host.
+# This file does not change github.com/robots.txt.
+# See ANTHROPIC-OPT-OUT.md for scope.
+
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Claude-SearchBot
+Disallow: /
+
+User-agent: Claude-User
+Disallow: /
+
+User-agent: Claude-Web
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /
